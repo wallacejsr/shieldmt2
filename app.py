@@ -8,12 +8,13 @@ import logging
 import os
 import re
 import secrets
+import struct
 import time
 from inspect import signature
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from psycopg.rows import dict_row
 from starlette.concurrency import run_in_threadpool
 
@@ -28,6 +29,10 @@ if "telemetry" in signature(FastAPI).parameters:
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, **runtime_options)
 PRIVATE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 log = logging.getLogger("shield.database")
+IMAGE_ROUTE = "/v1/support/images"
+IMAGE_CODES = {"ASC-B101", "ASC-B102", "ASC-O990"}
+IMAGE_TTL = 7 * 86400
+MAX_IMAGE = 54 + 640 * 360 * 3
 
 
 def token():
@@ -122,6 +127,56 @@ def list_tickets(page):
     return {"items": rows[:PAGE_SIZE], "has_more": len(rows) > PAGE_SIZE}
 
 
+def image_key(code, reference):
+    if code not in IMAGE_CODES or not re.fullmatch(r"[a-f0-9]{32}", reference):
+        raise TicketError(400, "invalid_image_reference")
+    return code, reference
+
+
+def validate_image(body):
+    if not 54 <= len(body) <= MAX_IMAGE:
+        raise TicketError(413, "invalid_image_size")
+    magic, size, reserved1, reserved2, offset = struct.unpack_from("<2sIHHI", body)
+    header, width, height, planes, bits, compression, pixels, xppm, yppm, colors, important = (
+        struct.unpack_from("<IiiHHIIiiII", body, 14))
+    if ((magic, size, reserved1, reserved2, offset, header, planes, bits, compression,
+         xppm, yppm, colors, important) != (b"BM", len(body), 0, 0, 54, 40, 1, 24, 0, 0, 0, 0, 0)
+            or not 1 <= width <= 640 or not -360 <= height <= -1
+            or pixels != ((width * 3 + 3) & ~3) * -height or len(body) != 54 + pixels):
+        raise TicketError(400, "invalid_image")
+
+
+def save_image(code, reference, body, peer):
+    validate_image(body)
+    bucket = hmac.new(token().encode(), peer.encode(), hashlib.sha256).hexdigest()
+    now = int(time.time())
+    with connect() as db:
+        db.execute("SET LOCAL statement_timeout = '4s'")
+        db.execute("SELECT pg_advisory_xact_lock(19001750, 2)")
+        db.execute("DELETE FROM shield_support.images WHERE received_at <= %s", (now - IMAGE_TTL,))
+        if db.execute("SELECT 1 FROM shield_support.images WHERE code=%s AND reference=%s",
+                      (code, reference)).fetchone():
+            return
+        counts = db.execute("""SELECT count(*) AS total,
+            count(*) FILTER (WHERE received_at > %s) AS recent,
+            count(*) FILTER (WHERE sender_bucket=%s AND received_at > %s) AS sender
+            FROM shield_support.images""", (now - 3600, bucket, now - 3600)).fetchone()
+        if counts["total"] >= 100 or counts["recent"] >= 25 or counts["sender"] >= 6:
+            raise TicketError(429, "image_rate_limited")
+        db.execute("""INSERT INTO shield_support.images(code,reference,received_at,sender_bucket,body)
+            VALUES (%s,%s,%s,%s,%s)""", (code, reference, now, bucket, body))
+
+
+def find_image(code, reference):
+    now = int(time.time())
+    with connect() as db:
+        db.execute("SET LOCAL statement_timeout = '4s'")
+        row = db.execute("""SELECT body FROM shield_support.images
+            WHERE code=%s AND reference=%s AND received_at > %s""",
+            (code, reference, now - IMAGE_TTL)).fetchone()
+    return row["body"] if row else None
+
+
 @app.exception_handler(TicketError)
 async def ticket_error(_request, exc):
     return PlainTextResponse(str(exc), status_code=exc.status, headers=PRIVATE)
@@ -162,3 +217,34 @@ async def inbox(request: Request):
     if not re.fullmatch(r"[1-9][0-9]{0,4}", page):
         raise TicketError(400, "invalid_page")
     return JSONResponse(await run_in_threadpool(list_tickets, int(page)), headers=PRIVATE)
+
+
+@app.post(IMAGE_ROUTE)
+async def submit_image(request: Request):
+    if os.environ.get("AZRAEL_SHIELD_IMAGES") != "1":
+        raise TicketError(404, "not_found")
+    if request.headers.get("content-type") != "image/bmp" or request.url.query:
+        raise TicketError(415, "unsupported")
+    code, reference = image_key(request.headers.get("x-shield-code", ""),
+                                request.headers.get("x-shield-reference", ""))
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_IMAGE:
+            raise TicketError(413, "invalid_image_size")
+        body.extend(chunk)
+    await run_in_threadpool(save_image, code, reference, bytes(body), address(request))
+    return Response(status_code=204, headers=PRIVATE)
+
+
+@app.get(IMAGE_ROUTE)
+async def get_image(request: Request):
+    supplied = request.headers.get("authorization", "").encode()
+    if not hmac.compare_digest(supplied, b"Bearer " + token().encode()):
+        raise TicketError(401, "unauthorized")
+    if os.environ.get("AZRAEL_SHIELD_IMAGES") != "1":
+        raise TicketError(404, "not_found")
+    code, reference = image_key(request.query_params.get("code", ""), request.query_params.get("reference", ""))
+    body = await run_in_threadpool(find_image, code, reference)
+    if body is None:
+        raise TicketError(404, "not_found")
+    return Response(body, media_type="image/bmp", headers=PRIVATE)

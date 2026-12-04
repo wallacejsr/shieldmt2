@@ -22,3 +22,21 @@ Origin=https://shieldmt2.vercel.app
 Entre no jogo com o executável de teste, pressione **Ctrl+F12**, clique em **Suporte** e envie uma descrição fictícia. Compare o protocolo exibido com o recebido em **Solicitações**. A versão normal do cliente usa a mesma configuração.
 
 Coloque a URI do banco e o token somente nas configurações privadas. O repositório contém apenas código e instruções. Na instalação do painel, preserve o diretório `data` existente.
+
+## Imagem do jogo nas ocorrências
+
+1. No SQL Editor do Supabase, execute `migracao-imagens.sql` no mesmo banco da API.
+2. Publique o `app.py` desta pasta na Vercel com a variável de produção `AZRAEL_SHIELD_IMAGES=1`. Use o token do leitor já configurado.
+3. No `azrael-support.ini` ao lado do cliente de teste, adicione `DetectionImages=1` à seção `[Support]`.
+4. Entre no jogo e aceite o aviso de privacidade. Pressione **Ctrl+F12** no cliente preparado para teste. Na aba **Ocorrências** do painel, abra a nova ocorrência e clique em **Consultar imagem**.
+
+O quadro é copiado em memória a partir do back buffer do jogo quando a janela está ativa. Caso o cliente já tenha registrado a escolha, ela fica em `HKCU\Software\Azrael2\Shield`, no valor `GameWindowImageConsentV1`. Com o jogo fechado, defina esse valor como `0` para revogar ou remova o valor para exibir a pergunta novamente.
+
+As imagens ficam consultáveis por sete dias. A API remove as linhas expiradas na próxima submissão. Para exclusão em horário fixo mesmo sem novos envios, agende no banco a instrução abaixo para execução diária.
+
+```sql
+DELETE FROM shield_support.images
+WHERE received_at <= EXTRACT(EPOCH FROM NOW())::bigint - 604800;
+```
+
+O painel só consulta imagens associadas a uma ocorrência do jogo com código e referência correspondentes. Uma imagem fornecida pelo cliente serve como contexto de análise.
