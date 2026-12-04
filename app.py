@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,7 @@ from support_tickets import INBOX, MAX_BODY, PAGE_SIZE, SUBMIT, TOKEN, TicketErr
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 PRIVATE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+log = logging.getLogger("shield.database")
 
 
 def token():
@@ -30,10 +32,38 @@ def token():
 
 
 def connect():
-    uri = os.environ.get("DATABASE_URL", "")
+    uri = os.environ.get("DATABASE_URL", "").strip()
     if not uri:
+        log.warning("SHIELD_DB stage=connect reason=database_url_missing")
         raise TicketError(503, "unavailable")
-    return psycopg.connect(uri, connect_timeout=4, sslmode="require", prepare_threshold=None, row_factory=dict_row)
+    try:
+        return psycopg.connect(uri, connect_timeout=4, sslmode="require", prepare_threshold=None, row_factory=dict_row)
+    except psycopg.Error as exc:
+        database_log("connect", exc)
+        raise TicketError(503, "unavailable") from exc
+
+
+def database_log(stage, exc):
+    # Inspect locally, emit only fixed categories and validated SQLSTATE. libpq messages can include secrets.
+    state = exc.sqlstate if re.fullmatch(r"[A-Z0-9]{5}", exc.sqlstate or "") else None
+    message = str(exc).lower()
+    reason = {
+        "28P01": "password_rejected", "28000": "database_access_rejected",
+        "42P01": "table_not_found", "42703": "column_not_found", "42501": "permission_denied",
+        "57014": "query_timeout", "53300": "connection_limit"
+    }.get(state)
+    if not reason:
+        patterns = (
+            ("tenant or user not found", "pooler_user_or_project_not_found"),
+            ("password authentication failed", "password_rejected"),
+            ("ssl", "tls_failure"),
+            ("timeout", "connection_timeout"),
+            ("could not translate host", "host_resolution_failed"),
+            ("invalid connection", "invalid_database_url"),
+            ("invalid uri", "invalid_database_url"),
+        )
+        reason = next((label for fragment, label in patterns if fragment in message), "database_error")
+    log.warning("SHIELD_DB stage=%s reason=%s sqlstate=%s", stage, reason, state or "none")
 
 
 def address(request):
@@ -92,7 +122,8 @@ async def ticket_error(_request, exc):
 
 
 @app.exception_handler(psycopg.Error)
-async def database_error(_request, _exc):
+async def database_error(_request, exc):
+    database_log("query", exc)
     return PlainTextResponse("unavailable", status_code=503, headers=PRIVATE)
 
 
