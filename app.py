@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import time
+from inspect import signature
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -19,7 +20,12 @@ from starlette.concurrency import run_in_threadpool
 from support_tickets import INBOX, MAX_BODY, PAGE_SIZE, SUBMIT, TOKEN, TicketError, validate
 
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+# Vercel already instruments ASGI with its bundled OpenTelemetry. Avoid a second
+# instrumentation layer that expects a newer OpenTelemetry API at request time.
+runtime_options = {}
+if "telemetry" in signature(FastAPI).parameters:
+    runtime_options["telemetry"] = dict(tracing=False, metrics=False, logs=False, auto_configure=False)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, **runtime_options)
 PRIVATE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 log = logging.getLogger("shield.database")
 
