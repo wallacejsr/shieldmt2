@@ -28,9 +28,11 @@ Coloque a URI do banco e o token somente nas configurações privadas. O reposit
 1. No SQL Editor do Supabase, execute `migracao-imagens.sql` no mesmo banco da API.
 2. Publique o `app.py` desta pasta na Vercel com a variável de produção `AZRAEL_SHIELD_IMAGES=1`. Use o token do leitor já configurado.
 3. No `azrael-support.ini` ao lado do cliente de teste, adicione `DetectionImages=1` à seção `[Support]`.
-4. Entre no jogo e aceite o aviso de privacidade. Pressione **Ctrl+F12** no cliente preparado para teste. Na aba **Ocorrências** do painel, abra a nova ocorrência e clique em **Consultar imagem**.
+4. Para validar a captura, use um perfil do Windows com autorização já registrada. Entre no jogo e pressione **Ctrl+F12** no cliente preparado para teste. Na aba **Ocorrências** do painel, abra a nova ocorrência e clique em **Consultar imagem**.
 
-O quadro é copiado em memória a partir do back buffer do jogo quando a janela está ativa. Caso o cliente já tenha registrado a escolha, ela fica em `HKCU\Software\Azrael2\Shield`, no valor `GameWindowImageConsentV1`. Com o jogo fechado, defina esse valor como `0` para revogar ou remova o valor para exibir a pergunta novamente.
+O quadro é copiado em memória a partir do back buffer do jogo quando a janela está ativa. O cliente consulta a autorização salva no perfil do Windows. Em perfis sem autorização, a captura fica desativada.
+
+O cliente grava em JPEG com resolução de até 1920 × 1080, limitada pela resolução real do jogo. O tamanho máximo do arquivo continua em 691.254 bytes. A API e o painel também aceitam o BMP dos clientes anteriores.
 
 As imagens ficam consultáveis por sete dias. A API remove as linhas expiradas na próxima submissão. Para exclusão em horário fixo mesmo sem novos envios, agende no banco a instrução abaixo para execução diária.
 

@@ -11,10 +11,12 @@ import secrets
 import struct
 import time
 from inspect import signature
+from io import BytesIO
 
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from PIL import Image
 from psycopg.rows import dict_row
 from starlette.concurrency import run_in_threadpool
 
@@ -133,9 +135,20 @@ def image_key(code, reference):
     return code, reference
 
 
-def validate_image(body):
+def validate_image(body, kind):
     if not 54 <= len(body) <= MAX_IMAGE:
         raise TicketError(413, "invalid_image_size")
+    if kind == "image/jpeg":
+        if not body.startswith(b"\xff\xd8\xff") or not body.endswith(b"\xff\xd9"):
+            raise TicketError(400, "invalid_image")
+        try:
+            with Image.open(BytesIO(body), formats=["JPEG"]) as image:
+                if not 1 <= image.width <= 1920 or not 1 <= image.height <= 1080:
+                    raise TicketError(400, "invalid_image")
+                image.load()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise TicketError(400, "invalid_image") from exc
+        return
     magic, size, reserved1, reserved2, offset = struct.unpack_from("<2sIHHI", body)
     header, width, height, planes, bits, compression, pixels, xppm, yppm, colors, important = (
         struct.unpack_from("<IiiHHIIiiII", body, 14))
@@ -146,8 +159,8 @@ def validate_image(body):
         raise TicketError(400, "invalid_image")
 
 
-def save_image(code, reference, body, peer):
-    validate_image(body)
+def save_image(code, reference, body, kind, peer):
+    validate_image(body, kind)
     bucket = hmac.new(token().encode(), peer.encode(), hashlib.sha256).hexdigest()
     now = int(time.time())
     with connect() as db:
@@ -223,7 +236,8 @@ async def inbox(request: Request):
 async def submit_image(request: Request):
     if os.environ.get("AZRAEL_SHIELD_IMAGES") != "1":
         raise TicketError(404, "not_found")
-    if request.headers.get("content-type") != "image/bmp" or request.url.query:
+    kind = request.headers.get("content-type")
+    if kind not in {"image/bmp", "image/jpeg"} or request.url.query:
         raise TicketError(415, "unsupported")
     code, reference = image_key(request.headers.get("x-shield-code", ""),
                                 request.headers.get("x-shield-reference", ""))
@@ -232,7 +246,7 @@ async def submit_image(request: Request):
         if len(body) + len(chunk) > MAX_IMAGE:
             raise TicketError(413, "invalid_image_size")
         body.extend(chunk)
-    await run_in_threadpool(save_image, code, reference, bytes(body), address(request))
+    await run_in_threadpool(save_image, code, reference, bytes(body), kind, address(request))
     return Response(status_code=204, headers=PRIVATE)
 
 
@@ -247,4 +261,5 @@ async def get_image(request: Request):
     body = await run_in_threadpool(find_image, code, reference)
     if body is None:
         raise TicketError(404, "not_found")
-    return Response(body, media_type="image/bmp", headers=PRIVATE)
+    kind = "image/jpeg" if body.startswith(b"\xff\xd8\xff") else "image/bmp"
+    return Response(body, media_type=kind, headers=PRIVATE)
